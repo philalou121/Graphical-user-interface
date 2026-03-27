@@ -1,0 +1,2083 @@
+import asyncio
+import cProfile
+import importlib
+import json
+import math
+import pstats
+import struct
+import tkinter.tix
+import warnings
+import time
+import threading
+import queue
+import re
+import locale
+
+import numpy as np
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from tkinter import filedialog, messagebox, ttk
+import bleak
+import matplotlib
+import nest_asyncio
+import Blue
+from Blue import *
+from dateutil import tz
+from matplotlib import dates, ticker, pyplot as plt
+#import BLE_connector_Bleak
+from Process_CH_data import *
+from Data_processing import *
+import pickle
+import datetime
+import serial.tools.list_ports
+from Tests import Test
+from Plots import Plot
+from Titrations import titration
+
+# from memory_profiler import profile
+
+
+#Global variables
+font1 = 'Helvetica 15 bold'
+font2 = 'Helvetica 11 bold'
+font3 = 'Helvetica 10'
+# hotfix to run nested asyncio to correctly close Bleak without having to wait for timeout to reconnect to device again
+nest_asyncio.apply()
+
+matplotlib.use('TkAgg')  # Makes sure that all windows are rendered using tkinter
+
+address_default = 'FE:B7:22:CC:BA:8D'
+uuids_default = ['340a1b80-cf4b-11e1-ac36-0002a5d5c51b', ]
+write_uuid = '330a1b80-cf4b-11e1-ac36-0002a5d5c51b'
+
+sender_battery_voltage = "battery_voltage"
+SUPPRESS_WARNINGS = True
+if SUPPRESS_WARNINGS:
+    warnings.filterwarnings("ignore")
+
+
+class App(tk.Tk):
+    """Main window of app based on tkinter framework.Runs asynchronously, dynamically scheduling which loop to run next depending on intervals."""
+    plots: Plot
+
+    def __init__(self, loop: asyncio.AbstractEventLoop): #Function to initialize the application window (the interface)
+        """:param loop: parent event loop for asynchronous execution, it is not unique in this app"""
+        super().__init__() #Initialize super
+
+        self.Titration_cBox = None #Don't have anything preselected in the titration selection box
+        self.new_data = {} #Prepare a table for the new data
+        self.loop = loop #This is in the declaration,it runs and stops the event loop
+        self.toggle_cursor = False #Cursors are not visible initially
+        self.width = 10
+
+        self.current_test_type = None #A value stocking the current test type (None, "SWV", "Titration" or "CV")
+
+        self.path_list = [] #A list of file paths
+        self.output_path = os.getcwd() + "\\output" #"Where will the files end up?" In the Current Working Path Directory + \output
+        self.data_path = os.getcwd() + "\\data" #"Where is the data?"
+        self.titration_path = os.getcwd() + "\\data_titration" #"Where are past titrations?"
+        self.create_directories([self.output_path, self.data_path]) #If those paths don't exist, create them
+        self.is_there_blue = False          #To remember if we have a BLUENRG available
+
+        self.electrode_list = {}            #Create a list of electrodes
+        self.titration_list = {}            #Create a list of titrations
+        self.current_electrode = None       #Don't preselect an electrode
+        self.raw_data_df = None             #Who knows
+        self.update_raw_data_graph = False  #Don't upgrade raw_data_graph yet
+        self.titration_df = None            #Who knows
+        self.update_titration_graph = False #Don't upgrade the titration graph yet
+        self.to_update_plots = False        #Don't update plots yet
+        self.datapoint_select_N = 0         #No datapoint selected
+        self.thread_result = -1             #Current thread result: Below nothing
+        self.data_received = False          #We have not received any new data yet
+        self.isHill = False                 #The titration curve is linear
+        self.check_params = False           #Do not check parameters yet
+        self.continuous_running = False     #Do not run continuously
+        self.newblue = Blue()               #Create a bluetooth object
+        self.vcmd = self.register(self.validate)
+        ################################################# Menu bar #######################################################
+
+        def on_button_file_save_csv(): #If you click the "Save to csv" button
+            try:
+                self.print('Saving to .csv ...')
+                saving_window = tk.Toplevel(master=self)                #Its master is self.
+                saving_window.resizable(width=False, height=False)      #The window's size can be modified by the user
+                saving_window.title("Saving Options")                   #Window title
+                electrodes_frame = tk.Frame(master=saving_window)       #A frame for the electrode, its master being saving_window. A frame is a part of a window or of another frame or something else. We are creating a space to put widgets inside.
+                parameters_frame = tk.Frame(master=saving_window)       #A frame for the parameters
+                titration_frame = tk.Frame(master=parameters_frame)
+                Lovric_frame = tk.Frame(master=parameters_frame)
+                volta_frame = tk.Frame(master=parameters_frame)
+                save_btn_frame = tk.Frame(master=saving_window)
+                saving_window.rowconfigure(0, weight=1)
+                saving_window.rowconfigure(1, weight=1)
+                electrodes_frame.grid(row=0, column=0, sticky="nesw")
+                parameters_frame.grid(row=0, column=1)
+                save_btn_frame.grid(row=1, columnspan=2)
+                elec_lst = {} #List of electrodes
+                titration_lst = {} #List of titrations
+                lovric_lst = {} #List of lovric
+                volta_lst = {} #List of voltammograms
+                first = True #This is our first time in this loop
+                tk.Label(master=electrodes_frame, text="Electrodes", font=font1).pack(side=tk.TOP, anchor="n",
+                                                                                      fill=tk.BOTH) #Labels are just text. You can skip them
+                if len(self.electrode_list.keys()) != 0: #If there are not 0 electrodes listed in the self list...
+                    for (key, value) in self.electrode_list.items():
+                        # packing electrodes
+                        ebtn = ttk.Checkbutton(master=electrodes_frame, text=key, variable=tk.IntVar())
+                        ebtn.state(["selected", "!alternate"])
+                        elec_lst[ebtn] = value
+                        ebtn.pack(side=tk.TOP, anchor="nw")
+                        # packing parameters
+                        for exp in list(self.electrode_list[key].get_experiments()):
+                            if first:
+                                first = False
+                                for (test_type, test) in enumerate(self.electrode_list[key].get_tests(exp).values()):
+                                    if test.type == "Titration":
+                                        tk.Label(master=titration_frame, text="Titration parameters", font=font1).pack(
+                                            side=tk.TOP)
+                                        df = test.get_df()
+                                        if not df.empty:
+                                            for col in df.columns:
+                                                if col not in titration_lst.keys() and col != "time" and col != "frequency" and col != "concentration":
+                                                    pbtn = ttk.Checkbutton(master=titration_frame, text=col,
+                                                                           variable=tk.IntVar())
+                                                    pbtn.state(["selected", "!alternate"])
+                                                    titration_lst[pbtn] = col
+                                                    pbtn.pack(side=tk.TOP, anchor="nw")
+                                    if test.type == "CV":
+                                        tk.Label(master=Lovric_frame, text="Cyclic voltammetry parameters",
+                                                 font=font1).pack(side=tk.TOP)
+                                        if not test.get_df().empty:
+                                            for col in test.get_df().columns:
+                                                if col not in lovric_lst.keys():
+                                                    pbtn = ttk.Checkbutton(master=Lovric_frame, text=col,
+                                                                           variable=tk.IntVar())
+                                                    pbtn.state(["selected", "!alternate"])
+                                                    lovric_lst[pbtn] = col
+                                                    pbtn.pack(side=tk.TOP, anchor="nw")
+                                    if test.type == "SWV":
+                                        tk.Label(master=volta_frame, text="Square wave voltammetry  parameters",
+                                                 font=font1).pack(side=tk.TOP)
+                                        if not test.get_df().empty:
+                                            for col in test.get_df().columns:
+                                                if col not in volta_lst.keys():
+                                                    pbtn = ttk.Checkbutton(master=volta_frame, text=col,
+                                                                           variable=tk.IntVar())
+                                                    pbtn.state(["selected", "!alternate"])
+                                                    volta_lst[pbtn] = col
+                                                    pbtn.pack(side=tk.TOP, anchor="nw")
+                else:
+                    self.print('No data to save')
+                    messagebox.showinfo('Info', 'No data to save')
+
+                if not titration_lst:
+                    tk.Label(master=titration_frame, text="No parameters to show", font=font2).pack(side=tk.TOP,
+                                                                                                    anchor="nw")
+                if not lovric_lst:
+                    tk.Label(master=Lovric_frame, text="No parameters to show", font=font2).pack(side=tk.TOP,
+                                                                                                 anchor="nw")
+                if not volta_lst:
+                    tk.Label(master=volta_frame, text="No parameters to show", font=font2).pack(side=tk.TOP,
+                                                                                                anchor="nw")
+
+                titration_frame.pack(side=tk.TOP, anchor="nw")
+                Lovric_frame.pack(side=tk.TOP, anchor="nw")
+                volta_frame.pack(side=tk.TOP, anchor="nw")
+
+                def on_button_save():
+                    date = datetime.datetime.now().strftime('%Y-%m-%d')
+                    path = f"{self.output_path}\\{date}"
+                    if not os.path.exists(path):
+                        os.makedirs(path)
+
+                    titration_df = None
+                    lovric_df = None
+                    volta_df = None
+                    first_titration = True
+                    first_lovric = True
+                    first_volta = True
+                    for (electrode_chckbtn, electrode_obj) in elec_lst.items():
+                        if "selected" in electrode_chckbtn.state():
+                            for exp in list(electrode_obj.get_experiments()):
+                                for (test_type, test) in enumerate(self.electrode_list[key].get_tests(exp).values()):
+                                    e_name = electrode_obj.name
+                                    if test.type == "Titration":
+                                        if not test.get_df().empty:
+                                            df = test.get_df()
+                                            frequency = list(df["frequency"])[0]
+                                            if first_titration:
+                                                titration_df = df[["time", "concentration"]].copy()
+                                                first_titration = False
+                                            for (chk_btn, p_name) in titration_lst.items():
+                                                if "selected" in chk_btn.state():
+                                                    data = df[[p_name]].copy()
+                                                    data.rename(columns={p_name: f'{p_name}_{e_name}_{frequency}hz'},
+                                                                inplace=True)
+                                                    titration_df = pd.concat([titration_df, data], axis=1)
+                                    elif test.type == "CV":
+                                        if not test.get_df().empty:
+                                            df = test.get_df()
+                                            charge = df['peak_current'] / df["frequency"]
+                                            charge.columns = [f'charge_{e_name}']
+                                            if first_lovric:
+                                                lovric_df = df[["time", "frequency"]].copy()
+                                                first_lovric = False
+                                            lovric_df = pd.concat([lovric_df, charge], axis=1)
+                                            for (chk_btn, p_name) in lovric_lst.items():
+                                                if "selected" in chk_btn.state():
+                                                    data = df[[p_name]].copy()
+                                                    data.rename(columns={p_name: f'{p_name}_{e_name}'}, inplace=True)
+                                                    pd.concat(data, charge)
+                                                    lovric_df = pd.concat([lovric_df, data], axis=1)
+
+                                    elif test.type == "SWV":
+                                        if not test.get_df().empty:
+                                            df = test.get_df()
+                                            frequency = list(df["frequency"])[0]
+                                            if first_volta:
+                                                volta_df = df[["time", "concentration"]].copy()
+                                                first_volta = False
+                                            for (chk_btn, p_name) in volta_lst.items():
+                                                if "selected" in chk_btn.state():
+                                                    data = df[[p_name]].copy()
+                                                    data.rename(columns={p_name: f'{p_name}_{e_name}_{frequency}hz'},
+                                                                inplace=True)
+                                                    volta_df = pd.concat([volta_df, data], axis=1)
+                                    else:
+                                        self.print(f"test type {test.type} doen't exist")
+                                    try:
+                                        print(f"{test.type} for {e_name}_{frequency} has been saved")
+                                    except Exception:
+                                        pass
+                    try:
+                        if titration_df is not None:
+                            titration_df.to_csv(path_or_buf=f"{path}\\titration.csv")
+                        if lovric_df is not None:
+                            lovric_df.to_csv(path_or_buf=f"{path}\\lovric.csv")
+                        if volta_df is not None:
+                            volta_df.to_csv(path_or_buf=f"{path}\\voltammogram.csv")
+                    except PermissionError as e:
+                        debug()
+                        messagebox.showerror('Error', e.__str__())
+                    else:
+                        messagebox.showinfo('Info', f"Data has been save to {path}")
+                    saving_window.quit()
+                    saving_window.destroy()
+
+                tk.Button(master=save_btn_frame, text="Save", command=on_button_save).pack(side=tk.TOP, anchor="center")
+
+            except Exception as e:
+                self.print(e)
+                debug()
+                messagebox.showerror('Error', e.__str__())
+        #End of on_button_file_save_csv()
+        def on_button_close():  # stop tasks before close the window.
+            try:
+                print('Exiting...')
+                try:
+                    self.loop.run_until_complete(self.stop_scanning_handle())
+                    self.loop.run_until_complete(self.BLE_connector_instance.disconnect())
+
+                except Exception:
+                    pass
+                for task in self.tasks:
+                    self.tasks[task].cancel()
+                self.loop.stop()
+                self.destroy()
+                self.quit()
+                print('Exiting finished!')
+            except Exception as e:
+                print(e)
+                debug()
+                messagebox.showerror('Error', e.__str__())
+
+        def on_button_process_CH_titration():
+            process_CH_File(self, self.data_path, "Titration")
+
+        def on_button_process_CH_Experiment():
+            process_CH_File(self, self.data_path, "SWV")
+
+        def on_button_set_output_path():
+            try:
+                self.print('setting output path ...')
+                dir_name = tk.filedialog.askdirectory(parent=self, title='Choose a folder for .log file')
+                self.output_path = dir_name
+                self.print('Path has been set to ' + dir_name)
+            except Exception as e:
+                self.print(e)
+                debug()
+                messagebox.showerror('Error', e.__str__())
+
+        def on_button_Toggle_fit(): #If you click the toggle fit button, it will toggle the type of fit, then it will change the type of fit and modify the graphs accordingly
+            self.isHill = not self.isHill
+            self.update_titration_graph = True
+            self.to_update_plots = True
+
+        def on_button_about(): #If you click the About button, it will find the README file in the current directory and open it
+            try:
+                self.print('Opening About file ...')
+                filename = os.getcwd() + '\\README.md'
+                os.startfile(filename)
+            except Exception as e: #If there is an error, print the error
+                self.print(e)
+                debug()
+                messagebox.showerror('Error', e.__str__())
+
+        #def on_button_seek(): #If you click the Seek Bluetooth button, this is a test for now
+
+
+            #self.print("Hey")
+            #self.newblue.themain()
+            #asyncio.sleep(1)
+
+        def keyPressed(event): #When a key (on the keyboard) is pressed
+            try:
+                #self.print("try")
+                test = self.current_electrode.get_tests(self.Experiment_cBox.get())["SWV"]
+                #self.print("test")
+                #Update_test_variable_frame(self.current_electrode.get_tests(self.Experiment_cBox.get())["SWV"])
+            except:
+                pass
+            try:
+                if event.keysym == 'Left': #If you press the left arrow
+                    if not self.chkBtn_show_latest_voltammogram_var.get() and self.volta_slider.get() > 0: #If you have not checked the Latest voltammogram checkbox and that the position of the slider is above zero
+                        self.volta_slider.set(self.volta_slider.get() - 1) #Move 1 time to the left, get previous voltammogram
+                elif event.keysym == 'Right':
+                    if not self.chkBtn_show_latest_voltammogram_var.get() and self.volta_slider.get() < len( #If you have not checked the latest voltammogram checkbox and that the position of the slider is below the number of raw data clusters
+                            self.raw_data_df): #This used to be len(self.titration_df), but that made no sense as the arrows are used to navigate the voltammograms.
+                        self.volta_slider.set(self.volta_slider.get() + 1) #Move 1 time to the right, get next voltammogram
+            except Exception:
+                pass
+
+        self.bind_all('<Key>', keyPressed) #If a keyboard key is pressed, activate the keyPressed function
+
+        #Okay, you know that bar at the top with "File", "Load CH Data", "Tests", etc? These are menus.
+        menubar = tk.Menu(self) #This is the bar where all the menus are laid out
+
+        filemenu = tk.Menu(menubar, tearoff=0) #This is where we add the File menu
+        # filemenu.add_command(label="Load old experiments", command=on_button_load_exp)
+        filemenu.add_command(label="Save to .csv", command=on_button_file_save_csv) #This is one of the options of the File menu. Label is what we can read, command is the function executed by this option
+
+        filemenu.add_command(label="Exit", command=on_button_close)
+        menubar.add_cascade(label="File", menu=filemenu) #This is to create a little "File" label we can click on to access the options.
+
+        #bluemenu = tk.Menu(menubar, tearoff=0)  # This is the Bluetooth menu
+        #bluemenu.add_command(label="Seek Bluetooth", command=on_button_seek)
+        #menubar.add_cascade(label="Bluetooth", menu=bluemenu)
+
+        calib_menu = tk.Menu(menubar, tearoff=0) #This is the Load CH menu
+        calib_menu.add_command(label='Process Titration', command=on_button_process_CH_titration)
+        calib_menu.add_command(label='Process Experiment', command=on_button_process_CH_Experiment)
+        menubar.add_cascade(label="Load CH data", menu=calib_menu)
+
+        serialmenu = tk.Menu(menubar, tearoff=0) #This is the Tests menu
+        serialmenu.add_command(label="Change Output filepath", command=on_button_set_output_path)
+        menubar.add_cascade(label="Tests", menu=serialmenu)
+
+        Graphmenu = tk.Menu(menubar, tearoff=0) #This is the Graph menu
+        Graphmenu.add_command(label="Toggle Hill/Linear fit", command=on_button_Toggle_fit)
+        menubar.add_cascade(label="Graph", menu=Graphmenu)
+
+        helpmenu = tk.Menu(menubar, tearoff=0) #This is the Help menu
+        helpmenu.add_command(label="About...", command=on_button_about)
+        menubar.add_cascade(label="Help", menu=helpmenu)
+
+
+
+        self.config(menu=menubar)
+        #End of menu bar creation
+
+
+        self.tasks = {}  # list of tasks to be continuously executed at the same time (asynchronously, not in parallel)
+
+        ###############################################################################################################
+        self.protocol("WM_DELETE_WINDOW", on_button_close)  # the red x button
+        self.wm_title("SwiftMote") #Title of the window
+        self.iconbitmap('ico/SwiftLogo.ico') #Image of the icon
+        screen_width = self.winfo_screenwidth() #Screen width and height depends on the monitor size and the user's input (you know, when you adjust the window size by dragging the sides)
+        screen_height = self.winfo_screenheight()
+        self.geometry(f"{screen_width}x{screen_height - 100}+1-43")  # the size of the GUI
+        self.resizable(True, True) #Yes, we can change the width and height of the window
+
+        # initialize the right part of the GUI (the space with the graphs)
+        self.frameGraph = tk.Frame(master=self, highlightbackground="black", highlightthickness=1)  # div
+        self.plots = Plot(master=self, frame=self.frameGraph) #The graphs we will be tracing
+
+        #self.canvas_Controls = tk.Canvas(master=self, bd=0, highlightthickness=0)
+        #self.scrollbar_Controls = tk.Scrollbar(self.canvas_Controls, orient = 'vertical')
+        #self.scrollbar_Controls.pack(side=tk.RIGHT, fill=tk.Y)
+        #self.canvas_Controls.yscrollcommand = self.scrollbar_Controls.set
+        #self.canvas_Controls.pack(side=tk.LEFT, fill=tk.BOTH, expand=False)
+        #self.scrollbar_Controls.config(command=self.canvas_Controls.yview)
+        # Initialize the left part of the GUI (The part with the parameters)
+        self.frameControls = tk.Frame(master=self, highlightbackground="black", highlightthickness=1) #= self.interior = tk.Frame(master=self.canvas_Controls, highlightbackground="black", highlightthickness=1)  # div
+        #self.interior_id = self.canvas_Controls.create_window(0,0,window=self.interior,anchor=tk.NW)
+        #def _configure_canvasinterior(event):
+        #    self.Controls_size = (self.interior.winfo_reqwidth(), self.interior.winfo_reqheight())
+        #    self.canvas_Controls.config(scrollregion="0 0 %s %s" % self.Controls_size)
+        #    if self.interior.winfo_reqwidth() != self.canvas_Controls.winfo_width():
+        #        self.canvas_Controls.config(width=self.interior.winfo_width())
+        #    if self.interior.winfo_reqheight() != self.canvas_Controls.winfo_height():
+        #        self.canvas_Controls.config(height=self.interior.winfo_height())
+        #
+        #def _configure_canvasControls(event):
+        #    if self.interior.winfo_reqwidth() != self.canvas_Controls.winfo_width():
+        #        self.canvas_Controls.itemconfigure(self.interior_id, width=self.canvas_Controls.winfo_width())
+        #    if self.interior.winfo_reqheight() != self.canvas_Controls.winfo_height():
+        #        self.canvas_Controls.itemconfigure(self.interior_id, width=self.canvas_Controls.winfo_height())
+
+
+        self.init_controls(master=self.frameControls) #Initalize controls
+
+
+        self.frameControls.pack(side=tk.LEFT, fill=tk.BOTH, expand=False) #Controls on the left, fill both sides?, do not expand
+        self.frameGraph.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+
+        #self.interior.bind('<Configure>', _configure_canvasinterior(self))
+        #self.canvas_Controls.bind('<Configure>', _configure_canvasControls(self))
+
+        self.tasks["SeekBlue"] = loop.create_task(self.newblue.seek(), name="BlueBlue") #New task named UI. Will loop according to interval.
+        self.tasks["UI"] = loop.create_task(self.update_ui_loop(interval=1 / 60), name="UI") #New task named UI. Will loop according to interval.
+        time.sleep(0.005)  # small delay to let dicts init
+        self.tasks["Plot"] = loop.create_task(self.update_plot_loop(interval=1 / 60), name="Plot") #New task named plot.
+
+        # self.tasks["Autosave"] = loop.create_task(self.autosave_loop(percentage_of_time=20), name="Autosave")
+        #################################################################
+        # Testing purposes
+        self.time_type = True
+        #################################################################
+
+
+
+    def create_directories(self, dir_list): #Create a path (aka folder(s))
+        for path in dir_list:
+            if not os.path.exists(path):
+                os.makedirs(path)
+
+    def init_controls(self, master): #Initialize controls
+
+        #I'm going to test something. It will be used to make sure we entre only integers in the Entry boxes
+
+        frameTestVariables = tk.Frame(master=master, highlightbackground="black", highlightthickness=1)  # div
+
+        """Initializes controls param master: reference to parent object """
+        self.current_values = {}  # values from variable fields that can be sent to the device
+        self.option_cbox_values = {}
+        self.graph_values = {}
+        self.calib_data_dict = {}
+        frameCommConnection = tk.Frame(master=master,
+                                       highlightbackground="black",
+                                       highlightthickness=1,
+                                       width=self.winfo_width()
+                                       )  # div
+
+        ############################ Serial Device selection #############################################
+
+        tk.Label(master=frameCommConnection, text="Select Serial port", font=font1).pack(side=tk.TOP)
+
+        def refresh_Serial_devices(): #Check if there are new serial devices available
+            try:
+                serial_devices_list = serial.tools.list_ports.comports()
+                ports = [] #Create an array of ports
+                for port, _, _ in sorted(serial_devices_list): #Add all ports to the list sort it.
+                    ports.append(port)
+                if self.newblue.d:
+                    ports.append(self.newblue.d)
+                ports.append("Dummy BlueNRG")
+
+                self.comport_cbox["state"] = "readonly" #This means you cannot modify it
+                if not ports:
+                    ports.append("No device detected")
+
+                self.comport_cbox['values'] = ports  # The possible values of the comport_cbox
+
+            except Exception as e: #If there's an error or that there are no ports
+                self.print(e)
+                debug()
+                messagebox.showerror('Error', 'No serial devices connected to scan for devices\n\n' + e.__str__())
+
+        def apply_selected_Serial_device(event):
+            #pass
+            self.tasks["Serial"] = loop.create_task(self.register_data_callbacks_serial(interval=5), name="Serial") #Create a task named serial
+            try:
+                Update_test_variable_frame(self.current_electrode.get_tests(self.Experiment_cBox.get())[self.current_test_type])
+            except:
+                pass
+
+        self.comport = tk.StringVar()
+        self.comport_cbox = tk.ttk.Combobox(master=frameCommConnection,
+                                            values=[],
+                                            textvariable=self.comport,
+                                            postcommand=refresh_Serial_devices,
+                                            width=40,
+                                            state="readonly",
+                                            ) #This is the box from which we will choose our device
+        self.comport_cbox.bind('<<ComboboxSelected>>', apply_selected_Serial_device) #If you select something in the combobox, start the apply_selected(etc) function
+        self.comport_cbox.pack(side=tk.TOP, fill=tk.X)
+
+        ############################ Frame init for data control #############################################
+
+        frameElectrode = tk.Frame(master=master,
+                                  highlightbackground="black",
+                                  highlightthickness=1,
+                                  width=self.winfo_width()
+                                  )  # div #This is the div (sort of like a box) where everything related to the electrode selection, experiment selection, titration selection, displayed data selection and results selection will appear.
+        tk.Label(master=frameElectrode, text="Electrode", font=font1).pack(side=tk.TOP) #Make a label that says "Electrode" at the top
+        frameElectrodebox = tk.Frame(master=frameElectrode,
+                                     width=40) #This is a div for everything related to the electrode selection
+        frameElectrodebox.columnconfigure(0, weight=1) #Only one column
+
+        frameExperiment = tk.Frame(master=frameElectrode,
+                                   highlightbackground="black",
+                                   highlightthickness=0)  # div #This is a div for everything related to the experiment selection
+        tk.Label(master=frameExperiment, text="Experiment", font=font2).pack(side=tk.TOP) #Label: Experiment
+
+        frameTitration = tk.Frame(master=frameExperiment,
+                                   highlightbackground="black",
+                                   highlightthickness=0)  # div #Titration selection div
+        tk.Label(master=frameTitration, text="Load Titration", font=font2).pack(side=tk.TOP) #Label: Load Titration
+
+        frameExpType = tk.Frame(master=frameExperiment,
+                                highlightbackground="black",
+                                highlightthickness=0)  # div #Displayed data div
+        tk.Label(master=frameExpType, text="Displayed data", font=font2).pack(side=tk.TOP) #Label: Displayed data
+
+        frameTest_results = tk.Frame(master=frameExpType,
+                                     highlightbackground="black",
+                                     highlightthickness=0)  # div #Results div
+
+        frameTest_params = tk.Frame(master=master,
+                                    highlightbackground="black",
+                                    highlightthickness=1
+                                    )  # div #div: Test parameters (not in the same box as the last few)
+
+        frameTest_params_params = tk.Frame(master=frameTest_params,
+                                           highlightbackground="black",
+                                           highlightthickness=1
+                                           )  # div #div within frameTest_params div: parameters
+        tk.Label(master=frameTest_params_params, text="Test parameters", font=font1).pack(side=tk.TOP) #Label: Test parameters
+        frameTest_params_btn = tk.Frame(master=frameTest_params,
+                                        highlightbackground="black",
+                                        highlightthickness=1
+                                        )  # div #div within frameTest_params div: Buttons
+
+        frameTest_params_btn.columnconfigure(0, weight=1) #Three columns for the buttons
+        frameTest_params_btn.columnconfigure(1, weight=1)
+        frameTest_params_btn.columnconfigure(2, weight=1)
+
+        ############################ Electrode selection with dropdown Experiment updating #############################################
+        def update_electrode_list(): # Function to update the electrode list
+            elec_list = list(os.listdir(f"{self.data_path}"))
+            self.Electrode_cBox["values"] = elec_list
+
+        self.Electrode_cBox = ttk.Combobox(master=frameElectrodebox,
+                                           values=[],
+                                           width=self.width,
+                                           justify="center",
+                                           font=font3,
+                                           postcommand=update_electrode_list)
+
+        self.Electrode_cBox.bind('<<ComboboxSelected>>', lambda event: set_electrode(event))
+        self.Electrode_cBox.pack(side=tk.TOP, fill=tk.X)
+
+
+        add_electrode_btn = tk.Button(master=frameElectrodebox, state="normal", text="Add new electrode",
+                                      command=lambda: add_electrode())
+        add_electrode_btn.pack(side=tk.TOP, fill=tk.X)
+        del_electrode_btn = tk.Button(master=frameElectrodebox, state="normal", text="Delete electrode",
+                                      command=lambda: del_electrode())
+        del_electrode_btn.pack(side=tk.TOP, fill=tk.X)
+        frameElectrodebox.pack(side=tk.TOP, fill=tk.BOTH, expand=False)
+
+        def del_electrode():
+            electrode = self.current_electrode
+            electrode.delete(self.data_path)
+            self.electrode_list.pop(electrode.name)
+            self.print(f"{electrode.name} deleted successfully")
+            self.Electrode_cBox.set("")
+
+        def load_electrode(name):
+            with open(f"{self.data_path}\\{name}", "rb") as f:
+                self.electrode_list[name] = pickle.load(f)
+
+
+        def load_titration(name):
+            self.update_titration_graph = True
+            with open(f"{self.titration_path}\\{name}", "rb") as f:
+                self.titration_list[name] = pickle.load(f)
+
+
+        def set_electrode(event):
+            electrode_name = self.Electrode_cBox.get()
+            # if electrode_name not in self.electrode_list.keys():
+            #     load_electrode(electrode_name)
+            load_electrode(electrode_name)
+            self.current_electrode = self.electrode_list[electrode_name]
+            self.Experiment_cBox['state'] = "active"
+            self.Experiment_cBox.set("")
+            self.titration_df = None
+            self.test_cBox.set("")
+            self.latest_volta_btn["state"] = "disabled"
+            self.raw_data_df = None
+            self.to_update_plots = True
+            add_experiment_btn['state'] = "active"
+            del_experiment_btn['state'] = "active"
+            save_titration_btn['state'] = "active"
+
+
+        def set_new_electrode():
+            electrode_name = self.Electrode_cBox.get()
+            load_electrode(electrode_name)
+            self.current_electrode = self.electrode_list[electrode_name]
+            self.Experiment_cBox['state'] = "active"
+            self.Experiment_cBox.set("")
+            self.titration_df = None
+            self.test_cBox.set("")
+            self.latest_volta_btn["state"] = "disabled"
+            self.raw_data_df = None
+            self.to_update_plots = True
+            add_experiment_btn['state'] = "active"
+            del_experiment_btn['state'] = "active"
+
+        def add_electrode():
+            name = self.Electrode_cBox.get()
+            if os.path.isfile(f"{self.data_path}\\{name}") or name in self.electrode_list.keys():
+                messagebox.showerror('Error', f'{name} already exist, please modify name')
+            elif name == "":
+                messagebox.showerror('Error', f'please add electrode name')
+            else:
+                self.electrode_list[name] = Electrode(name)
+                self.electrode_list[name].save(self.data_path)
+                self.print(f"{name} created successfully")
+                self.Electrode_cBox.set(self.electrode_list[name].name)
+                set_new_electrode()
+
+        # ############################# Experiment selection from selected Electrode ######################################################
+        def update_experience_list():
+            self.Experiment_cBox['values'] = self.current_electrode.get_experiments()
+
+        self.Experiment_cBox = tk.ttk.Combobox(master=frameExperiment,
+                                               width=40,
+                                               state="disabled",
+                                               postcommand=update_experience_list)
+
+        self.Experiment_cBox.bind('<<ComboboxSelected>>', lambda event: set_experiment(event))
+        self.Experiment_cBox.pack(side=tk.TOP, fill=tk.X)
+
+        add_experiment_btn = tk.Button(master=frameExperiment, text="Add Experiment", state="disabled",
+                                       command=lambda: add_experiment())
+        add_experiment_btn.pack(side=tk.TOP, fill=tk.X)
+        del_experiment_btn = tk.Button(master=frameExperiment, text="Delete Experiment", state="disabled",
+                                       command=lambda: del_experiment())
+        del_experiment_btn.pack(side=tk.TOP, fill=tk.X)
+        save_titration_btn = tk.Button(master=frameExperiment, text="Save Titration", state="disabled",
+                                       command=lambda: save_titration())
+        save_titration_btn.pack(side=tk.TOP, fill=tk.X)
+
+        # ############################# Titration selection from file ######################################################
+        def update_titration_list():
+            titr_list = list(os.listdir(f"{self.titration_path}")) #Copy the contents of the file from the file in the titration path into the list
+            self.Titration_cBox['values'] = titr_list #The possible values of Titration cBox are updated with the list
+
+        def set_titration(event):
+            file_name = self.Titration_cBox.get()
+            match = re.match(r"^(.*)\((.*)\)\.csv$", file_name)
+            if match:
+                electrode_name = match.group(1)
+                titration_name = match.group(2)
+            else:
+                titration_name = file_name
+            self.titration_df = None
+            if file_name:
+                load_titration(titration_name)
+                self.current_titration = self.titration_list[file_name]
+                self.titration_df = self.current_titration.get_df().sort_values(by=["concentration"])
+                if self.plots.prev_min_pt is None:
+                    self.plots.min_pt = list(self.titration_df["concentration"])[0]
+                    self.plots.max_pt = list(self.titration_df["concentration"])[-1]
+                # self.test_cBox.set("")
+                # self.latest_volta_btn["state"] = "disabled"
+                # self.raw_data_df = None
+                self.to_update_plots = True
+            pass
+
+        self.Titration_cBox = tk.ttk.Combobox(master=frameTitration,
+                                               width=40,
+                                               state="disabled",
+                                               postcommand=update_titration_list)
+
+        self.Titration_cBox.bind('<<ComboboxSelected>>', lambda event: set_titration(event))
+        self.Titration_cBox.pack(side=tk.TOP, fill=tk.X)
+        frameTitration.pack(side=tk.TOP, fill=tk.BOTH, expand=False)
+
+        def add_experiment():
+            if self.Experiment_cBox.get() == "":
+                messagebox.showerror('Error', f'please add experiment name')
+            else:
+                name = self.Experiment_cBox.get()
+                electrode = self.current_electrode
+                if name in electrode.get_experiments():
+                    messagebox.showerror('Error', f'{name} already exist, please modify name')
+                else:
+                    electrode.create_experiment(self.Experiment_cBox.get())
+                    self.print(f"{name} created successfully")
+                    self.Experiment_cBox.event_generate('<<ComboboxSelected>>')
+                    electrode.save(self.data_path)
+
+        def del_experiment():
+            name = self.Experiment_cBox.get()
+            electrode = self.current_electrode
+            if name in electrode.get_experiments():
+                electrode.del_experiment(name)
+                electrode.save(self.data_path)
+                self.print(f"{name} deleted successfuly")
+                self.Experiment_cBox.set("")
+                self.titration_df = None
+                block_tests()
+            else:
+                messagebox.showerror('Error', f"{name} doesn't exists in {electrode.name}")
+
+        def save_titration():
+            if self.Experiment_cBox.get() == "":
+                messagebox.showerror('Error', f'please select an experiment')
+            else:
+                exper_name = self.Experiment_cBox.get()
+                electrode_name = self.Electrode_cBox.get()
+                name = f"{electrode_name}({exper_name}).csv"
+                folder = str((f"{self.titration_path}"))
+                # Create titration
+                titr = titration(electrode_name, exper_name, folder, self.titration_df)
+                self.titration_list[name] = titr
+                titr.save(folder)
+
+        def set_experiment(event):
+            self.titration_df = None
+            experiment_name = self.Experiment_cBox.get()
+            if experiment_name not in self.current_electrode.get_experiments():
+                self.print(f"{experiment_name} doesn't exist")
+            else:
+                self.test_cBox['state'] = 'active'
+                create_titration_btn["state"] = 'active'
+                create_Lovric_btn["state"] = 'active'
+                create_Volta_btn["state"] = 'active'
+                self.test_cBox.event_generate('<<ComboboxSelected>>')
+                if self.current_electrode.get_tests(experiment_name)["Titration"].get_df().shape[0] > 0:
+                    self.titration_df = self.current_electrode.get_tests(experiment_name)["Titration"].get_df().sort_values(by=["concentration"])
+                    self.plots.min_pt = list(self.titration_df["concentration"])[0]
+                    self.plots.max_pt = list(self.titration_df["concentration"])[-1]
+                    self.update_titration_graph = True
+                    self.Titration_cBox['state'] = 'disabled'
+                else:
+                    self.Titration_cBox['state'] = 'active'
+            self.to_update_plots = True
+
+        frameExperiment.pack(side=tk.TOP, fill=tk.BOTH, expand=False)
+
+        # ############################# Experiment type selection from selected Experiment ######################################################
+        def block_tests():
+            self.test_cBox.set("")
+            self.test_cBox['state'] = 'disabled'
+            create_titration_btn["state"] = 'disabled'
+            create_Lovric_btn["state"] = 'disabled'
+            create_Volta_btn["state"] = 'disabled'
+            for child in frameTest_params_params.winfo_children():
+                child.destroy()
+            update_plot()
+            self.raw_data_df = None
+
+        def update_test_list():
+            self.test_cBox["values"] = list(self.current_electrode.get_tests(self.Experiment_cBox.get()).keys())
+            self.latest_volta_btn["state"] = "active"
+
+        self.test_cBox = tk.ttk.Combobox(master=frameExpType,
+                                         width=40,
+                                         state="disabled",
+                                         postcommand=update_test_list)
+
+        self.test_cBox.bind('<<ComboboxSelected>>', lambda event: set_test_graph(event))
+        self.test_cBox.pack(side=tk.TOP, fill=tk.X)
+        frameExpType.pack(side=tk.TOP, fill=tk.BOTH, expand=False)
+
+        def set_test_graph(event):
+            if self.test_cBox.get() != "":
+                self.raw_data_df = self.current_electrode.get_tests(self.Experiment_cBox.get())[
+                    self.test_cBox.get()].get_df()
+                self.plots.rt_concentration_data["rt concentration"].set_data([], [])
+                self.update_raw_data_graph = True
+                self.to_update_plots = True
+
+        ############################################### Results ##################################################
+        frameTestVariablesGrid = tk.Frame(master=frameTest_results)
+        frameTestVariablesGrid.pack(side=tk.TOP, anchor=tk.N)  # div 2
+
+        tk.Label(master=frameExpType, text="Results", font=font2).pack(side=tk.TOP)
+
+        def update_plot():
+            self.to_update_plots = True
+
+        self.chkBtn_show_latest_voltammogram_var = tk.IntVar(value=0)
+        self.latest_volta_btn = tk.Checkbutton(master=frameExpType,
+                                               text="Latest voltammogram",
+                                               variable=self.chkBtn_show_latest_voltammogram_var,
+                                               command=update_plot,
+                                               font=font3,
+                                               state="disabled")
+
+        self.latest_volta_btn.pack(side=tk.TOP)
+
+        def refresh_slider(event):
+            if self.test_cBox.get() != "":
+                update_raw_data_graph(event)
+
+        self.volta_slider_val = tk.IntVar(value=1)
+        self.volta_slider = tk.Scale(frameExpType,
+                                     orient='horizontal',
+                                     showvalue=False,
+                                     sliderlength=0,
+                                     length=325,
+                                     command=refresh_slider,
+                                     from_=1,
+                                     to=1,
+                                     state="disabled"
+                                     )
+        self.volta_slider_text = tk.Label(master=frameExpType, font=font3)
+        self.volta_slider_text.pack(side=tk.TOP, fill=tk.BOTH, expand=1, padx=0, pady=0)
+        self.volta_slider.pack(side=tk.TOP, fill=tk.Y, expand=1, padx=0, pady=0)
+
+        def update_raw_data_graph(event):
+            self.update_raw_data_graph = True
+            self.to_update_plots = True
+
+        def set_gain(event):
+            try:
+                value = self.gain_Cbox.get()
+
+                if not self.is_blue():
+                    if int(float(value)) == 0:
+                        self.print(f"Gain is zero {self.gain_Cbox.get()}")
+                        self.Rtia_Ebox["state"] = "normal"
+                    else:
+                        self.print(f"Gain is not zero {self.gain_Cbox.get()}")
+                        self.Rtia_Ebox["state"] = "normal"
+                        self.Rtia_Ebox.delete(0, "end")
+                        self.Rtia_Ebox.insert(0, 0)
+                        self.Rtia_Ebox["state"] = "disabled"
+            except Exception:
+                debug()
+
+        def change_params(test: Test):
+            pass
+
+        self.tasks["Check_queue"] = loop.create_task(self.check_queue(), name = "Check_queue")
+
+        def Update_test_variable_frame(test: Test):  # used to set variable list for the test chosen in the combo box self.tests_cbox
+            for child in frameTest_params_params.winfo_children():
+                child.destroy()
+            tk.Label(master=frameTest_params_params, text=test.type, font=font2).pack(side=tk.TOP)
+            frameTestVariablesGrid = tk.Frame(master=frameTest_params_params)
+            frameTestVariablesGrid.pack(side=tk.TOP, anchor=tk.N)  # div 2
+            index = 0
+            self.test_params = {}
+
+            for variable, value in test.get_params().items():
+                if variable != "Concentration":
+                    self.test_params[variable] = tk.IntVar(value=value)
+                else:
+                    self.test_params[variable] = tk.DoubleVar(value=value)
+
+                if variable != "Rload" and variable != "Gain" and variable != "Rtia" and variable != "RunTime" and variable!="Concentration":
+                    tk.Label(master=frameTestVariablesGrid, text=variable, font=font3).grid(row=index, column=0,
+                                                                                            sticky='W')
+                    Entry_box = tk.Entry(master=frameTestVariablesGrid,
+                                         textvariable=self.test_params[variable],
+                                         width=self.width + 1,
+                                         font=font3,
+                                         justify="center",
+                                         validate='key',
+                                         validatecommand=(self.vcmd, '%P'))
+                    Entry_box.grid(row=index, column=1, pady=1)
+                else:
+                    if variable == "Rload":
+                        if not self.is_blue():
+                            tk.Label(master=frameTestVariablesGrid, text=variable, font=font3).grid(row=index, column=0,
+                                                                                                    sticky='W')
+                            Combo_box = tk.ttk.Combobox(master=frameTestVariablesGrid,
+                                                        textvariable=self.test_params[variable],
+                                                        width=self.width - 2,
+                                                        font=font3,
+                                                        values=["10", "33", "50", "100"],
+                                                        justify="center",
+                                                        state="readonly")
+                            Combo_box.grid(row=index, column=1, pady=1)
+                        else:
+                            pass
+                    elif variable == "Gain":
+                        tk.Label(master=frameTestVariablesGrid, text=variable, font=font3).grid(row=index, column=0,
+                                                                                                sticky='W')
+                        if self.is_blue():
+
+                            self.gain_Cbox = tk.ttk.Combobox(master=frameTestVariablesGrid,
+                                                             textvariable=self.test_params[variable],
+                                                             width=self.width - 2,
+                                                             font=font3,
+                                                             values=["1", "1.5", "2", "4", "9"],
+                                                             justify="center",
+                                                             state="readonly"
+                                                             )
+                            self.gain_Cbox.set("1")
+                        else:
+                            self.gain_Cbox = tk.ttk.Combobox(master=frameTestVariablesGrid,
+                                                             textvariable=self.test_params[variable],
+                                                             width=self.width - 2,
+                                                             font=font3,
+                                                             values=["0", "1", "2", "3", "4", "5", "6", "7"],
+                                                             justify="center",
+                                                             state="readonly")
+                        self.gain_Cbox.bind('<<ComboboxSelected>>', lambda event: set_gain(event))
+                        self.gain_Cbox.grid(row=index, column=1, pady=1)
+                    elif variable == "Rtia":
+                        if not self.is_blue():
+                            tk.Label(master=frameTestVariablesGrid, text=variable, font=font3).grid(row=index, column=0,
+                                                                                                    sticky='W')
+                            self.Rtia_Ebox = tk.Entry(master=frameTestVariablesGrid,
+                                                      textvariable=self.test_params[variable],
+                                                      width=self.width + 1,
+                                                      font=font3,
+                                                      justify="center",
+                                                      state="disabled")
+                            self.Rtia_Ebox.grid(row=index, column=1, pady=1)
+                            self.gain_Cbox.event_generate('<<ComboboxSelected>>')
+                        else:
+                            pass
+                    elif variable == "Concentration":
+                        tk.Label(master=frameTestVariablesGrid, text=variable, font=font3).grid(row=index, column=0,
+                                                                                                sticky='W')
+                        Entry_box = tk.Entry(master=frameTestVariablesGrid,
+                                             textvariable=self.test_params[variable],
+                                             width=self.width + 1,
+                                             font=font3,
+                                             justify="center")
+                        Entry_box.grid(row=index, column=1, pady=1)
+
+                index += 1
+            if test.type == 'SWV':
+                self.chkBtn_change_param = tk.IntVar(value=0)
+                change_param_btn = tk.Checkbutton(master=frameTestVariablesGrid,
+                                                  text="Change parameters",
+                                                  variable=self.chkBtn_change_param,
+                                                  command=lambda: change_params(
+                                                      self.current_electrode.get_tests(self.Experiment_cBox.get())[
+                                                          test.type]), #A lambda function is an extremely short function (one line).
+                                                  font=font3,
+                                                  state="normal")
+                change_param_btn.grid(row=index, columnspan=2, column=0, sticky="nesw")
+                if not self.is_blue():
+                    time_box = tk.Entry(master=frameTestVariablesGrid,
+                                        textvariable=self.test_params["RunTime"],
+                                        width=self.width + 1,
+                                        font=font3,
+                                        justify="center",
+                                        state="normal")
+                    time_box.grid(row=index - 1, column=1, pady=1)
+                if not self.continuous_running:
+                    Run_test_btn = tk.Button(master=frameTestVariablesGrid, state="active", text="Run Test",
+                                             command=lambda: run_test(test)) #This creates the Run test button. It is active, is labeled "Run Test" and commands the lambda function run_test(test)
+                    Run_test_btn.grid(row=index+1, column=0, sticky="nesw")
+                    Continuous_Run_test_btn = tk.Button(master=frameTestVariablesGrid, state="active",
+                                                        text="Continuous Run", command=lambda: run_continuous_test(test))
+                    Continuous_Run_test_btn.grid(row=index + 1, column=1, sticky="nesw")
+                elif self.continuous_running and not self.is_blue():
+                    Stop_test_btn = tk.Button(master=frameTestVariablesGrid, state="active", text="Stop Test",
+                                              command=test.stop_test)
+                    Stop_test_btn.grid(row=index + 1, column=2, sticky="nesw")
+                else:
+                    Stop_test_btn = tk.Button(master=frameTestVariablesGrid, bg='red', state="active", text="Stop Test",
+                                              command=self.stop_blue)
+                    Stop_test_btn.grid(row=index + 1, column= 0, sticky="nesw")
+            else:
+                Run_test_btn = tk.Button(master=frameTestVariablesGrid, state="active", text="Run Test",
+                                         command=lambda: run_test(test))
+                Run_test_btn.grid(row=index, columnspan=2, sticky="nesw")
+                Stop_test_btn = tk.Button(master=frameTestVariablesGrid, text="Stop Test", command=test.stop_test)
+                Stop_test_btn.grid(row=index + 1, columnspan=2, sticky="nesw")
+
+        create_titration_btn = tk.Button(master=frameTest_params_btn, state="disabled", text="Create Titration",
+                                         command=lambda: Create_titration())
+        create_Lovric_btn = tk.Button(master=frameTest_params_btn, state="disabled", text="Create CV",
+                                      command=lambda: Create_CV())
+        create_Volta_btn = tk.Button(master=frameTest_params_btn, state="disabled", text="Create SWV",
+                                     command=lambda: Create_SWV())
+        create_titration_btn.grid(row=0, column=0, sticky="nesw")
+        create_Lovric_btn.grid(row=0, column=1, sticky="nesw")
+        create_Volta_btn.grid(row=0, column=2, sticky="nesw")
+
+        def Create_titration(): #Make a titration
+            self.current_test_type = "Titration"
+            Update_test_variable_frame(self.current_electrode.get_tests(self.Experiment_cBox.get())[self.current_test_type])
+
+
+        def Create_CV(): #Make a ??? voltammogram
+            self.current_test_type = "CV"
+            Update_test_variable_frame(self.current_electrode.get_tests(self.Experiment_cBox.get())[self.current_test_type])
+
+
+        def Create_SWV(): #Make a squarewave voltammogram
+            self.current_test_type = "SWV"
+            Update_test_variable_frame(self.current_electrode.get_tests(self.Experiment_cBox.get())[self.current_test_type])
+
+        def run_test_thread(test, comport):
+            self.thread_result = test.run_test(comport, 115200)
+
+
+
+
+        def handle_test_results_delayed(test):
+            while self.thread_result == -1:
+                app.update()  # Allow the GUI to update
+                time.sleep(0.1)  # Sleep for 100ms
+            handle_test_results(test)  # Call handle_test_results once result is not -1
+            self.data_received = True
+
+        def handle_test_results(test):
+            if self.thread_result == 1:
+                self.current_electrode.save(self.data_path)
+                self.print("Test ran successfully")
+                app.update()
+            elif not self.continuous_running:
+                messagebox.showerror('Error 2', self.thread_result.__str__())
+            else:
+                if self.thread_result == "Test stopped by user":
+                    messagebox.showerror('Error', self.thread_result.__str__())
+                else:
+                    print('Error', self.thread_result.__str__())
+            self.thread_result = -1
+            self.Experiment_cBox.event_generate('<<ComboboxSelected>>')
+            self.Titration_cBox.event_generate('<<ComboboxSelected>>')
+            self.test_cBox.event_generate('<<ComboboxSelected>>')
+            self.volta_slider.set(len(test.get_df()) + 1)
+            # self.Experiment_cBox.event_generate('<<ComboboxSelected>>')
+
+        def run_test(test: Test):
+            try:
+                self.thread_result = -1
+                self.data_received = False
+                param = dict([(p[0], p[1].get()) for p in self.test_params.items()])
+                test.update_param(param)
+
+                if self.is_blue():
+                    self.tasks["RunRun"] = loop.create_task(self.newblue.run_cmd(param["E1"], param["E2"], param["Ep"], param["Gain"], param["Frequency"], param["Amplitude"], False), name="RunRun")
+
+                else:
+                    threading.Thread(target=run_test_thread, args=(test, self.comport_cbox.get())).start()
+                    self.print(self.thread_result)
+                    handle_test_results_delayed(test)
+                if test.type == "Titration":
+                    self.update_titration_graph = True
+            except Exception as e:
+                messagebox.showerror('Error 1', e.__str__())
+
+        def run_continuous_test(test:Test):
+            test.stop_continuous = False
+            self.continuous_running = True
+
+            def update_gui():
+                app.update()
+
+            def run_test_and_update_gui():
+                try:
+                    run_test(test)
+                    update_gui()
+                    index = 0
+                    if index < test.get_params()["RunTime"] and not test.stop_continuous:
+                        while self.data_received == False:
+                            pass
+                        app.after(3000, run_test_and_update_gui)  # Schedule the next run
+                    else:
+                        self.continuous_running = False
+                except Exception as e:
+                    messagebox.showerror('Error 1', e.__str__())
+
+            param = dict([(p[0], p[1].get()) for p in self.test_params.items()])
+            test.update_param(param)
+            self.print(param)
+
+            if self.is_blue():
+                Update_test_variable_frame(test)
+                self.tasks["ContRun"] = loop.create_task(
+                    self.newblue.run_cmd(param["E1"], param["E2"], param["Ep"], param["Gain"], param["Frequency"],
+                                         param["Amplitude"], True), name="ContRun")
+            else:
+                run_test_and_update_gui()  # Start the continuous test
+
+        frameTest_params_params.pack(side=tk.TOP, fill=tk.BOTH, expand=False)
+        frameTest_params_btn.pack(side=tk.TOP, fill=tk.BOTH, expand=False)
+
+
+
+        ######################################## Info screen params ########################################################################
+        def on_button_clear_info():
+            self.info_screen.config(state='normal')
+            self.info_screen.delete(1.0, 'end')
+            self.info_screen.config(state='disabled')
+
+        frameControlsInfo = tk.Frame(master=master,
+                                     highlightbackground="black",
+                                     highlightthickness=1,
+                                     )
+
+        self.clear_btn = tk.Button(master=frameControlsInfo, text="Clear Info screen", command=on_button_clear_info)
+        self.clear_btn.pack(side=tk.BOTTOM, fill=tk.BOTH, expand=False)
+
+        frameControlsInfo_grid = tk.Frame(master=frameControlsInfo,
+                                          highlightbackground="black",
+                                          )  # div
+        frameControlsInfo_grid.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self.scroll_bar = tk.Scrollbar(master=frameControlsInfo_grid)
+        self.scroll_bar.pack(side=tk.RIGHT, fill=tk.BOTH)
+        self.info_screen = tk.Text(master=frameControlsInfo_grid,
+                                   state="normal",
+                                   width=40,
+                                   yscrollcommand=self.scroll_bar.set,
+                                   wrap='word',
+                                   )
+        self.scroll_bar.config(command=self.info_screen.yview)
+        self.info_screen.pack(side=tk.LEFT, fill=tk.BOTH)
+
+
+
+        ################################################################################################################
+        frameCommConnection.pack(side=tk.TOP, fill=tk.BOTH, expand=False)
+        frameElectrode.pack(side=tk.TOP, fill=tk.BOTH, expand=False)
+        frameTest_params.pack(side=tk.TOP, fill=tk.BOTH, expand=False)
+        frameTestVariables.pack(side=tk.TOP, fill=tk.BOTH, expand=False)
+        frameControlsInfo.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        ################################################################################################################
+        #End of init_controls function
+
+    def verify_int(self, P):
+        self.print("Check")
+        if str.isdigit(P) or P == "":
+            return True
+        else:
+            return False
+    def validate(self, P):
+        check = str(P)
+        print(check)
+        check = check.removeprefix("-")
+        print(check)
+        if str.isnumeric(check) or check == "":
+            return True
+        else:
+            return False
+
+    #I made a queue in Blue.py to stock the results. This function, which will keep looping forever in the background, will check if there is data in the queue, and act accordingly if there is.
+    async def check_queue(self):
+        test_exists = False #We are not sure if test exists yet
+        while True: #That means keep going forever
+            try:
+                test = self.current_electrode.get_tests(self.Experiment_cBox.get())["SWV"] #get the current test
+                test_exists = True  #If the previous line succeeds, turn the test_exists variable to true
+            except:
+                await asyncio.sleep(25) #If there are no tests selected, wait for 25 seconds, then start the loop over     #This used to be a 30 second break, but Olive and I established a 15 seconds break between each measure in continuous mode, so I decided to make it so it won't have time to publish more than two during that time.
+            while test_exists: #While there is an existing test
+                while self.newblue.results_queue.qsize() > 0: #While there are test results in the queue
+                    self.print("Queue has received something")
+                    results = self.newblue.results_queue.get() #Get the latest results
+                    self.print("results retrieved")
+                    self.print(results)
+                    await self.arrange_data(results) #Arrange the results
+                    self.print("Arranging done") #This is to help us debug
+                    if test.add_result(test.results.shape[0], results[0], self.v_tab, self.good_raw_amp, test.get_params()["Frequency"]) == 1: #If we've successfully added the latest results to the test
+                        self.print("added result") #Also to debug
+                        self.current_electrode.save(self.data_path) #Save the results
+                        self.print("saved") #Can you guess what this is for? It's to tell you the Christian god has absolved your sins so you can go to heaven!
+                        # Nah, it's to help you debug.
+                        app.update() #This is to update while receiving results, like kickstat's continuous run
+                    else:
+                        self.print("Error") #In case it cannot save the test, I would like to know
+                await asyncio.sleep(10) #Wait ten seconds, then check if the test still exists
+                try:
+                    test = self.current_electrode.get_tests(self.Experiment_cBox.get())["SWV"]  # get the current test
+                except:
+                    test_exists = False  # If the previous line succeeds, turn the while test_exists to false (we call it toggle, since it can only be true or false)
+                    #This will break the test_exists loop and allow longer sleeps.
+                    #I did not break the forever loop, because then, I'd have to keep calling this function. Trust me, it's better this way.
+    def is_blue(self):
+        comport = self.comport_cbox.get()
+        return comport.__contains__("BlueNRG")
+    #This function will create and calculate the values inside the current table and call the function to make the voltage table
+
+
+    async def arrange_data(self, data):
+        self.print("testing arrange_data")
+        #self.print(data) #This was to make sure the data was correct
+        self.create_volt_tab(data[1], data[2], data[3]) #This calls for the function that will create the voltage table
+        self.print("hi")
+        raw_amp = data[4] #Putting the raw current data in a new table outside of data will make it easier to manipulate
+        #You can uncomment the following lines if there is an issue to help you debug
+        #self.print(data[5]) #To make sure this is the right data
+        #try:
+        #    ii = 0
+        #    while True:
+        #        self.print(raw_amp[ii])
+        #        ii += 1
+        #    self.print(ii) #This loops will help us determine how much data points we have.
+        #except: #This is necessary when you have a try "condition"
+        #    pass #You can't leave an except, if, while or for empty, so the command "pass" is a way to fill those conditions without anything happening.
+        #self.print(raw_amp) #To make sure you have the right data in the table
+        self.good_raw_amp=[] #Make a new table to have somewhere to store the corrected data
+        inc = 0 #The truth is... I struggle with for loops in python. So I build it with a while loop  ¯\_(ツ)_/¯ That means I must create a counter and make it equal to 0 first.
+        while inc<=self.num: #While the counter is smaller than or equal to the number of voltage points
+            #Add a condition later to send an error if the number of current points does not match the number of voltage points
+            self.good_raw_amp.append(abs(raw_amp[2*inc]-raw_amp[2*inc+1])) #Add the absolute value of the difference between the next two points to the end of the new table.
+            #self.print(abs(raw_amp[2*inc]-raw_amp[2*inc+1]))
+            inc+=1 #This isn't a for loop, so we have to increase the counter manually
+            #self.print(inc) # The code used to stall around here, so I used this to find out what was causing it to stall, the first step to that being "find when the code stalls" (It was stalling because I did not have enough current points for the number of voltage points)
+        #self.print("Out") #Another debug line
+
+
+    #This function creates the voltage table when we are using the bluetooth
+    def create_volt_tab(self, v_start, v_end, v_step):
+        self.print("in volt_tab")
+        v = v_start #Once again, I struggle with for loops in python. This time, the loop will start at the v_start voltage. Anywho, since v_start can be higher or lower than v_end, this allows us a simpler, more modular code
+        self.print(v)
+        self.v_tab = [] #Make a global table to store the voltage points, clear it if there is data in it
+        self.print("v_tab created")
+        self.print(v_step)
+        self.num=abs(v_end-v_start)/v_step #The number of points can be calculated this way.
+        self.print(self.num) #Once again, to debug, easier to find it by printing
+        if v_end < v_start: #If the starting point voltage is higher than the ending point voltage...
+            v_step = v_step * (-1) #Make v_step negative so that v will go down
+        while v != v_end: #While voltage counter is not equal to the ending voltage
+            self.v_tab.append(v) #Add new voltage to the end of the table
+            v = v + v_step #Increase (or decrease!) v by the value of v_step
+        self.v_tab.append(v) #With the while condition I imposed, I must either add the first value of the sequence before the loop, or add the last one after the loop. I decided to go with after because why not
+        self.print(self.v_tab) #Again, this is for debug
+
+
+
+    async def stop_blue(self):
+        self.continuous_running = False
+        await self.newblue.stop()
+        self.update()
+
+    async def register_data_callbacks_serial(self, interval):
+        try:
+            waiter = StableWaiter(interval=interval)
+        except Exception as e:
+            print(e)
+            return
+        while True:
+            try:
+                while self.new_data == {}:
+                    await waiter.wait_async()
+                    continue
+                data = [self.new_data["voltages"], self.new_data["currents"], self.new_data["frequency"]]
+                self.new_data = {}
+                for i in range(len(data[0])):
+                    self.print(str(data[0][i]) + ', ' + str(data[1][i]))
+                await self.on_new_data_callback_SWV(sender=self.sender_SWV, data_joined=data)
+
+            except Exception:
+                debug()
+
+    async def on_new_data_callback_SWV(self, sender, data: bytearray = bytearray(b'\x01\x02\x03\x04'),
+                                       data_joined=None):
+        try:
+            time_delivered = datetime.datetime.now(datetime.timezone.utc)
+            if data_joined:
+                data_joined = data_joined
+                time_best_effort = time_delivered
+            else:
+                status, transaction = self.process_packet(data=data, time_delivered=time_delivered)
+                if status != 0:  # Transaction is not complete
+                    return
+
+                data_joined = transaction.get_joined_data()
+                if data_joined is None:
+                    return
+
+                    # Time can only increment. If it decremented, it likely means BlueNRG chip rebooted.
+                if self.last_transaction_time <= transaction.get_min_time_of_transaction_creation():
+                    # Time incremented or stayed the same
+                    pass
+                else:
+
+                    self.time_changed_threshold += 1
+                    if self.time_changed_threshold > 1:
+                        self.time_changed_threshold = 0
+
+                        # Calculate new offset
+                        self.offest_time = transaction.get_min_time_of_transaction_delivery() - transaction.get_min_time_of_transaction_creation()
+                        temp = ['Time decremented, offset adjusted', self.offest_time]
+                        self.print(temp)
+                    else:
+                        self.print("Likely stale data, discarding Transaction")
+                        return
+                self.last_transaction_time = transaction.get_min_time_of_transaction_creation()
+
+                time_best_effort = transaction.get_min_time_of_transaction_creation() + self.offest_time
+
+            if sender not in self.SwiftMote_df.get_df_list():  # if data recieved from this sender very first time, create new Dataframe
+                self.SwiftMote_df.add_dataframe(sender)
+
+            self.SwiftMote_df.add_data_to_df(sender,
+                                             time_best_effort.timestamp() / 86400,
+                                             # days since 1970-01-01 in UTC, this is required for matplotlib
+                                             time_best_effort.astimezone().strftime("%Y-%m-%d %H:%M:%S:%f"),
+                                             # "%Y-%m-%d %H:%M:%S:%f %z"
+                                             data_joined[0],
+                                             data_joined[1],
+                                             data_joined[2]
+                                             )
+            self.to_update_plots = True
+
+        except ValueError as e:
+            self.print(e)
+            debug()
+        except Exception as e:
+            self.print(e)
+            debug()
+            messagebox.showerror('Error', e.__str__())
+
+    def process_packet(self, data, time_delivered):
+        """Processes a packet and returns transaction when finalized
+        Worst part of the code, needs to be optimized, but I don't know how"""
+        transaction_finished = None
+
+        if "transaction_in_progress" not in dir(self):  # if not defined, create new transaction
+            self.transaction_in_progress = Transaction()  # Transaction object, called only when the app starts
+        #  -1: transaction is complete, -2: transaction was just completed because new transaction code was detected
+        if self.transaction_in_progress.add_packet(data=data, time_delivered=time_delivered) in [-1, -2]:
+            # if error, maybe it is beginning of a new transaction? Try to add packet second time
+            transaction_finished = self.transaction_in_progress  # save reference of the previous transaction that has completed
+            self.transaction_in_progress = Transaction()  # create a new Transaction object, used in the following transactions
+            # -2 should never happen
+            if self.transaction_in_progress.add_packet(data=data, time_delivered=time_delivered) == -1:
+                # self.print("Error of starting new transaction, datahex: ", datahex)
+                return -1, None
+
+        if transaction_finished is not None and transaction_finished.finalized:
+            return 0, transaction_finished
+        if self.transaction_in_progress.finalized:  # Will execute only if 1 packet was expected, in theory
+            return 0, self.transaction_in_progress
+        else:
+            # self.print("Transaction is not complete yet")
+            return -2, None
+
+    async def update_plot_loop(self, interval):
+        """Updates plots inside UI, at regular intervals
+
+        param interval: minimum time between 2 updates, time of execution is taken in account
+        """
+        self.print('Plotting started')
+        waiter = StableWaiter(interval=interval)
+        while True:
+            try:
+                await waiter.wait_async()
+
+                if self.to_update_plots is False:
+                    # optimization to prevent re-drawing when there is no new data or when plotting is paused
+                    continue
+                self.to_update_plots = False
+                ######################################## Titration Graph ###################################################
+                if self.titration_df is not None:
+                    if self.plots.prev_min_pt is not None:
+                        Plot.prev_min_pt = self.plots.min_pt
+                    if self.plots.prev_max_pt is not None:
+                        self.plots.max_pt = Plot.prev_max_pt
+
+                    if self.update_titration_graph:
+                        concentration = list(self.titration_df['concentration'])
+                        max_gain = []
+                        for i in range(len(self.titration_df['raw_voltages'].iloc[:])):
+                            g = self.titration_df['peak_current'].iloc[i]
+                            max_gain.append(g)
+                        # normalized
+                        first_peak_value = max_gain[0]
+                        max_gain = [x / first_peak_value for x in max_gain]
+                        max_gain = [(x-1)*100 for x in max_gain]
+                        if self.isHill:
+                            if concentration[concentration.index(self.plots.min_pt)] < concentration[
+                                concentration.index(self.plots.max_pt)]:
+                                self.hf = HillFit(concentration[
+                                                  concentration.index(self.plots.min_pt):concentration.index(
+                                                      self.plots.max_pt) + 1],
+                                                  max_gain[concentration.index(self.plots.min_pt):concentration.index(
+                                                      self.plots.max_pt) + 1])
+                                self.hf.fitting()
+                            else:
+                                conc = concentration[concentration.index(self.plots.min_pt):concentration.index(
+                                    self.plots.max_pt) + 1]
+                                gain = max_gain[concentration.index(self.plots.min_pt):concentration.index(
+                                    self.plots.max_pt) + 1]
+                                gain.reverse()
+                                self.hf = HillFit(conc, gain)
+                                self.hf.fitting()
+                                self.hf.y_fit = np.flip(self.hf.y_fit)
+
+                            self.plots.titration_data["titration"].set_data(concentration, max_gain)
+                            self.plots.titration_data["fit"].set_data(self.hf.x_fit, self.hf.y_fit)
+                            self.plots.titration_data["fit"].set_label(
+                                f"$R^2$={self.hf.r_2:.3}, k ={self.hf.ec50:.3E}, n ={self.hf.nH:.3E}")
+                            self.plots.titration_data["lims"].set_data([self.plots.min_pt, self.plots.max_pt], [
+                                max_gain[concentration.index(self.plots.min_pt)],
+                                max_gain[concentration.index(self.plots.max_pt)]])
+                            self.plots.titration_data["lims"].set_label(f"Hill limits")
+
+                        else:
+                            self.linear_coefs = np.polyfit(concentration[
+                                                           concentration.index(self.plots.min_pt):concentration.index(
+                                                               self.plots.max_pt) + 1], max_gain[concentration.index(
+                                self.plots.min_pt):concentration.index(self.plots.max_pt) + 1], 1)
+                            fit_for_r2 = list(np.polyval(self.linear_coefs, concentration[concentration.index(
+                                self.plots.min_pt):concentration.index(self.plots.max_pt) + 1]))
+                            r_2 = r2_score(max_gain[concentration.index(self.plots.min_pt):concentration.index(
+                                self.plots.max_pt) + 1], fit_for_r2)
+                            self.plots.titration_data["titration"].set_data(concentration, max_gain)
+                            self.plots.titration_data["fit"].set_data(concentration[concentration.index(
+                                self.plots.min_pt):concentration.index(self.plots.max_pt) + 1], fit_for_r2)
+                            self.plots.titration_data["fit"].set_label(
+                                f"$R^2$={r_2:.3},a={self.linear_coefs[0]:.3}, b ={self.linear_coefs[1]:.3E}")
+                            self.plots.titration_data["lims"].set_data([self.plots.min_pt, self.plots.max_pt], [
+                                max_gain[concentration.index(self.plots.min_pt)],
+                                max_gain[concentration.index(self.plots.max_pt)]])
+                            self.plots.titration_data["lims"].set_label(f"Linear limits")
+
+                        max_x = np.max(max_gain)
+                        min_x = np.min(max_gain)
+                        max_concentration = np.max(concentration)
+                        min_concentration = np.min(concentration)
+
+                        self.plots.titration.set_ylim(min_x - abs(min_x / 3), max_x + abs(min_x / 3))
+                        self.plots.titration.set_xlim(min_concentration - abs(min_concentration / 3),
+                                                      max_concentration + abs(min_concentration / 3))
+                        self.plots.titration.legend().set_visible(True)
+                else:
+                    self.plots.reset_titration_graph()
+                ##################################################### voltammogram Graph #######################################################
+                if self.raw_data_df is not None and len(self.raw_data_df) != 0:
+                    length = len(self.raw_data_df)
+                    if self.chkBtn_show_latest_voltammogram_var.get():
+                        self.datapoint_select_N = length - 1
+                        self.volta_slider.set(self.datapoint_select_N + 1)
+                        self.volta_slider.config(state="disabled", sliderlength=0)
+                        self.volta_slider_text.config(text=f"{length}/{length}")
+                    else:
+                        self.volta_slider.config(state="active")
+                        self.volta_slider.config(to=length, sliderlength=30, showvalue=False)
+                        self.datapoint_select_N = self.volta_slider.get() - 1 if len(self.raw_data_df) > 0 else 0
+                        self.volta_slider_text.config(text=f"{self.datapoint_select_N + 1}/{length}")
+
+                    ################################################ change time format on axes ###################################
+                    if self.update_raw_data_graph == True:
+                        self.plots.rt_concentration.get_xaxis().set_major_formatter(
+                            matplotlib.dates.DateFormatter('%y-%m-%d %H:%M:%S', tz=tz.gettz('America/Montreal')))
+                        self.plots.rt_peak.get_xaxis().set_major_formatter(
+                            matplotlib.dates.DateFormatter('', tz=tz.gettz('America/Montreal')))
+                        _time = self.raw_data_df['time'].tolist()
+
+                        ############################################### Voltammogram Graph ######################################
+                        # try:
+                        self.plots.volt_graph_data["raw_data"].set_data(
+                            self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][25:],
+                            self.raw_data_df['raw_currents'].iloc[self.datapoint_select_N][25:])
+
+                        try:
+                            self.plots.volt_graph_data["smooth_data"].set_data(
+                                self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][25:],
+                                self.raw_data_df['smooth_data'].iloc[self.datapoint_select_N][25:])
+                            if len(self.plots.volt_graph_data["smooth_data"].get_xdata()) != len(self.plots.volt_graph_data["smooth_data"].get_ydata()):
+                                self.plots.volt_graph_data["smooth_data"].set_data([],[])
+                        except:
+                            print("No smooth data")
+                        print(len(self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][:]))
+                        print(len(self.raw_data_df['smooth_data'].iloc[self.datapoint_select_N][:]))
+                        testF = np.poly1d(np.polyfit(self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][:], self.raw_data_df['smooth_data'].iloc[self.datapoint_select_N][:], 100))
+                        data_testF = testF(self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][:]) #Test by Fred, trying to find a smooth function that follows the data well.
+                        #self.print(data_testF)
+                        baseline = []
+                        normalized_gain = []
+                        new_baseline = []
+
+                        for i in range(len(self.raw_data_df['raw_voltages'].iloc[:])):
+                            baseline.append(list(np.polyval(self.raw_data_df['baseline'].iloc[i],
+                                                            self.raw_data_df['raw_voltages'].iloc[i])))
+                            normalized_gain.append(list(np.polyval(self.raw_data_df['normalized_gain'].iloc[i],
+                                                                   self.raw_data_df['raw_voltages'].iloc[i])))
+
+                        #self.plots.volt_graph_data["testf"].set_data(self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][25:],
+                            #data_testF[25:])
+                        self.plots.volt_graph_data["baseline"].set_data(
+                            self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][25:],
+                            baseline[self.datapoint_select_N][25:])
+
+                        # self.plots.gain_data["Gain"].set_data(self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N],normalized_gain[self.datapoint_select_N])
+
+                        # Red line to show peak on voltammogram
+                        index = normalized_gain[self.datapoint_select_N].index(max(normalized_gain[self.datapoint_select_N]))
+
+                        self.plots.volt_graph.set_xlim(
+                            self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][25],
+                            self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][-1])
+
+
+                        max_raw_current = [max(raw_curr[25:]) for raw_curr in self.raw_data_df['raw_currents']]
+                        min_raw_current = [min(raw_curr[25:]) for raw_curr in self.raw_data_df['raw_currents']]
+                        max_gain = [max(gain) for gain in normalized_gain]
+                        min_gain = [min(gain) for gain in normalized_gain]
+                        self.plots.gain_data['PeakX'].set_data(
+                            [self.raw_data_df['peak_voltage'].iloc[self.datapoint_select_N],
+                             self.raw_data_df['peak_voltage'].iloc[self.datapoint_select_N]],
+                            [min(min_gain), max(max_gain)])
+                        self.print(self.raw_data_df['peak_voltage'].iloc[0])
+                        self.print(self.raw_data_df['peak_voltage'].iloc[self.datapoint_select_N])
+                        self.print(min(min_gain))
+                        self.print(max(max_gain))
+                        self.plots.volt_graph.set_ylim(min(min_raw_current), max(max_raw_current))
+                        self.plots.gain.set_ylim(min(min_gain), max(max_gain))
+                        self.print(self.raw_data_df['raw_currents'].iloc[self.datapoint_select_N][:])
+                        max_val = max(data_testF)
+                        self.print(max_val)
+                        top_index = np.where(np.isclose(data_testF, max_val, rtol=1e-4))[0]
+                        self.print(top_index)
+                        top_index_val = top_index[0]
+                        self.print(top_index_val)
+                        newline = self.test_line(self.raw_data_df['smooth_data'].iloc[self.datapoint_select_N][:],data_testF,top_index_val)
+                        print(newline)
+                        #self.plots.volt_graph_data["test_base"].set_data(self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][25:],newline[25:])
+
+                else:
+                    self.plots.reset_rt_graphs()
+                    self.volta_slider_text.config(text="No data in dataframe")
+                    self.volta_slider.config(state="disabled", sliderlength=0)
+                    self.plots.canvas.draw()
+                    pass
+
+                ###############################################  rt Graphs ####################################################
+                if self.raw_data_df is not None and len(self.raw_data_df) != 0 and self.titration_df is not None:
+                    if self.update_titration_graph == True or self.update_raw_data_graph == True:
+                        h0 = []
+                        h1 = []
+                        _time = self.raw_data_df['time'].tolist()
+                        for heights in list(self.raw_data_df['half_heigths'][:]):
+                            h0.append(heights[0])
+                            h1.append(heights[1])
+                        _peak_voltage = list(self.raw_data_df['peak_voltage'][:])
+                        _half_height0 = h0
+                        _half_height1 = h1
+                        self.plots.rt_peak_data["rt Peaks"].set_data(_time, _peak_voltage)
+                        self.plots.rt_peak_data["rt Peaks max"].set_data(_time, _half_height0)
+                        self.plots.rt_peak_data["rt Peaks min"].set_data(_time, _half_height1)
+                        self.plots.rt_peak.set_xlim(min(_time), max(_time))
+                        self.plots.rt_peak.set_ylim(self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][0],
+                                                    self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][-1])
+
+                        ########################################## rt Concentration ##########################################
+                        if self.test_cBox.get() != 'CV':
+                            try:
+                                real_concentration = []
+                                _t = []
+                                first = True
+                                for i in range(len(self.raw_data_df['raw_voltages'].iloc[:])):
+                                    # normalized_gain = list(np.polyval(self.raw_data_df['normalized_gain'].iloc[i], self.raw_data_df['raw_voltages'].iloc[i]))
+                                    # maximum_gain = np.max(normalized_gain)
+                                    #
+                                    baseline = list(np.polyval(self.raw_data_df['baseline'].iloc[i],
+                                                               self.raw_data_df['raw_voltages'].iloc[i]))
+                                    # g = self.raw_data_df['peak_current'].iloc[i] - baseline[
+                                    #     list(self.raw_data_df['raw_currents'].iloc[i]).index(
+                                    #         self.raw_data_df['peak_current'].iloc[i])]
+                                    g = self.raw_data_df['peak_current'].iloc[i] #- baseline[list(self.raw_data_df['raw_currents'].iloc[i]).index(self.raw_data_df['peak_current'].iloc[i])]
+
+                                    maximum_gain = g
+
+                                    if first:
+                                        first_peak_value = maximum_gain
+                                        first = False
+                                    # normalized
+                                    maximum_gain = maximum_gain/first_peak_value
+                                    maximum_gain = (maximum_gain - 1)*100
+
+                                    if self.isHill:
+                                        top, bottom, ec50, nH = self.hf.params
+                                        print("top: ", top, "bot: ", bottom)
+                                        print("max_gain", maximum_gain)
+                                        if bottom <= maximum_gain <= top:
+                                            if not np.isnan(ec50 * (((bottom - maximum_gain) / (maximum_gain - top)) ** (1 / nH))):
+                                                real_concentration.append(ec50 * (((bottom - maximum_gain) / (maximum_gain - top)) ** (1 / nH)))
+                                                _t.append(_time[i])
+                                    else:
+                                        c = (maximum_gain - self.linear_coefs[1]) / self.linear_coefs[0]
+                                        real_concentration.append(c)
+                                        _t.append(_time[i])
+
+                                    if self.test_cBox.get() == 'SWV':
+                                        try:
+                                            self.raw_data_df['concentration'].iloc[i] = real_concentration[-1]
+                                        except IndexError:
+                                            pass
+
+                                if len(real_concentration) > 0:
+                                    print("plotting concentration with time: ", _t)
+                                    self.plots.rt_concentration.set_ylim(min(real_concentration),
+                                                                         max(real_concentration))
+                                    self.plots.rt_concentration.set_xlim(min(_t), max(_t))
+                                    self.plots.rt_peak.set_xlim(min(_t), max(_t))
+                                    self.plots.rt_concentration_data["rt concentration"].set_data(_t, real_concentration)
+                                print("real_conc ", real_concentration)
+
+                            except Exception:
+                                debug()
+                                pass
+                self.update_titration_graph = False
+                self.update_raw_data_graph = False
+                self.plots.fig.tight_layout()
+                ############################################ Axes settings ##################################################
+
+                if self.toggle_cursor:
+                    self.cursors_v['peak_voltage_3'].set_data(
+                        [self.raw_data_df['peak_voltage'].iloc[self.datapoint_select_N],
+                         self.raw_data_df['peak_voltage'].iloc[self.datapoint_select_N]], [0, 1])
+
+                    self.cursors_h['peak_current_3'].set_data(
+                        [0, 1],
+                        [self.raw_data_df['peak_current'].iloc[self.datapoint_select_N],
+                         self.raw_data_df['peak_current'].iloc[self.datapoint_select_N]])
+            except Exception as e:
+                debug()
+                pass
+            else:
+                try:
+                    self.plots.canvas.draw()
+                except Exception as e:
+                    debug()
+                    pass
+    def test_line(self, smooth_dat, sec_smooth, peak_volt_x):
+        #Test later to see if getting y value is better from sav-gol or smoothed sav-gol
+        goal = 0
+        print(sec_smooth)
+        zero_right_x = 0
+        zero_left_x = 0
+        zero_right_y = 0
+        zero_left_y = 0
+        while zero_left_x == 0:
+            prev_slope = 0
+            index = peak_volt_x - 5
+            print("left")
+            print(goal)
+            slope_tab = []
+            while index != 0:
+                slope = sec_smooth[index-1]-sec_smooth[index]
+                slope_tab.append(slope)
+                if abs(slope) <= goal:
+                    zero_left_x = index
+                    zero_left_y = sec_smooth[index]
+                    break
+                elif slope > 0 > prev_slope:
+                    zero_left_x = index
+                    zero_left_y = sec_smooth[index]
+                    break
+                elif slope < 0 < prev_slope:
+                    zero_left_x = index
+                    zero_left_y = sec_smooth[index]
+                    break
+                else:
+                    index -= 1
+                    prev_slope = slope
+
+            for val in slope_tab:
+                val = abs(val)
+            print(min(slope_tab))
+            goal += 0.0005
+        goal = 0
+        while zero_right_x == 0:
+            prev_slope = 0
+            index = peak_volt_x + 5
+            while index != 0:
+                try:
+                    print("right")
+                    print(sec_smooth[index+1])
+                except:
+                    break
+                else:
+                    slope = (sec_smooth[index]-sec_smooth[index+1])
+                    if abs(slope) <= goal:
+                        zero_right_x = index
+                        zero_right_y = sec_smooth[index]
+                        break
+                    elif slope > 0 > prev_slope:
+                        zero_right_x = index
+                        zero_right_y = sec_smooth[index]
+                        break
+                    elif slope < 0 < prev_slope:
+                        zero_right_x = index
+                        zero_right_y = sec_smooth[index]
+                        break
+                    else:
+                        index += 1
+                        prev_slope = slope
+            goal += 0.0005
+        left_index = self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][zero_left_x]
+        right_index = self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][zero_right_x]
+        #line_xx = [left_index, right_index]
+        #line_yy = [zero_left_y, zero_right_y]
+        line_x=[]
+        line_y=[]
+        x = 0
+        while x < zero_left_x:
+            if np.isclose(smooth_dat[x], sec_smooth[x], rtol=2e-2):
+                line_x.append(self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][x])
+                line_y.append(smooth_dat[x])
+            else:
+                pass
+            x += 1
+        line_x.append(self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][zero_left_x])
+        line_y.append(smooth_dat[zero_left_x])
+        x = zero_right_x
+        line_x.append(self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][x])
+        line_y.append(smooth_dat[x])
+
+        while x < len(smooth_dat):
+            if np.isclose(smooth_dat[x], sec_smooth[x], rtol=2e-2):
+                line_x.append(self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][x])
+                line_y.append(smooth_dat[x])
+            else:
+                pass
+            x += 1
+
+        testF = np.poly1d(np.polyfit(line_x,line_y, 2))
+        data_testF = testF(self.raw_data_df['raw_voltages'].iloc[self.datapoint_select_N][
+                           :])  # Test by Fred, trying to find a smooth function that follows the data well.
+        #line=([line_xx],[line_yy])
+
+        self.print(data_testF)
+        return data_testF
+
+    async def update_ui_loop(self, interval):
+        """Updates UI, at regular intervals
+
+        param interval: minimum time between 2 updates, time of execution is taken in account
+        """
+        self.print('UI started')
+        waiter = StableWaiter(interval=interval)
+        while True:
+            try:
+                await waiter.wait_async()
+                self.update()
+            except Exception as e:
+                self.print(e)
+                debug()
+                messagebox.showerror('Error', e.__str__())
+
+    async def start_scanning_process(self):
+        """Starts scanning process"""
+        try:
+            self.stop_scanning_handle, self.dict_of_devices_global = await self.BLE_connector_instance.start_scanning()
+            self.print('Scanning started')
+            await asyncio.sleep(0.1)
+        except Exception as e:
+            self.print(e)
+            debug()
+            try:
+                self.print('Stopping scanning because of an error')
+                await self.stop_scanning_handle()
+            except Exception as e2:
+                self.print(e2)
+                debug()
+                messagebox.showerror('Error', e2.__str__())
+            messagebox.showerror('Error', e.__str__())
+
+    async def update_battery_loop(self, interval):
+        """Updates battery voltage, at regular intervals
+
+        param interval: minimum time between 2 updates, time of execution is taken in account
+        """
+        self.print('Battery update started')
+
+        waiter = StableWaiter(interval=interval)
+        while True:
+            try:
+                await waiter.wait_async()
+                # self.update()
+                voltage = await self.BLE_connector_instance.read_characteristic(
+                    char_uuid='340a1b80-cf4b-11e1-ac36-0002a5d5c51b')
+                if voltage is None:
+                    continue
+                # self.print(struct.unpack('<f', voltage))
+            except Exception:
+                pass
+                # self.print(e)
+                # debug()
+                # messagebox.showerror('Error', e.__str__())
+
+    async def autosave_loop(self, percentage_of_time):
+        """Automatically saves data to file, at regular intervals
+
+        param interval: minimum time between 2 updates, time of execution is taken in account
+        """
+        self.print('Auto save loop started')
+
+        waiter = StableWaiter(percentage_of_time=percentage_of_time)
+        i = 0
+        while True:
+            try:
+                await waiter.wait_async_constant_avg_time()
+                temp = [datetime.datetime.now().strftime('%x %X'), 'Autosaving...', i]
+                self.print(temp)
+                i += 1
+
+                date = datetime.datetime.now().strftime('%Y-%m-%d')
+                if date not in os.listdir(f"{self.output_path}"):
+                    os.mkdir(f"{self.output_path}\\{date}")
+                    os.makedirs(f"{self.output_path}\\{date}\\titrations")
+                    os.makedirs(f"{self.output_path}\\{date}\\experiments")
+                    os.makedirs(f"{self.output_path}\\{date}\\SW_experiments")
+
+                save_temp = {}
+                for df in self.curr_Titration_df.get_df_list():
+                    save_temp[df] = self.curr_Titration_df.get_df_data(df).to_dict(orient='index')
+                with open(f"{self.output_path}\\{date}\\titrations\\autosave.json",
+                          'w') as f:  # overwrite previous autosave
+                    json.dump(save_temp, f, indent=4, default=str)
+                    f.close()
+
+                save_temp = {}
+                for df in self.curr_Experiment_df.get_df_list():
+                    save_temp[df] = self.curr_Experiment_df.get_df_data(df).to_dict(orient='index')
+                with open(f"{self.output_path}\\{date}\\experiments\\autosave.json",
+                          'w') as f:  # overwrite previous autosave
+                    json.dump(save_temp, f, indent=4, default=str)
+                    f.close()
+
+                save_temp = {}
+                for df in self.SwiftMote_df.get_df_list():
+                    save_temp[df] = self.SwiftMote_df.get_df_data(df).to_dict(orient='index')
+                with open(f"{self.output_path}\\{date}\\SW_experiments\\autosave.json",
+                          'w') as f:  # overwrite previous autosave
+                    json.dump(save_temp, f, indent=4, default=str)
+                    f.close()
+
+            except Exception as e:
+                self.print(e)
+                debug()
+                messagebox.showerror('Error', e.__str__())
+
+    def print(self, txt):
+        self.info_screen.config(state='normal')
+        if type(txt) == list:
+            temp = ""
+            for i in txt:
+                temp = temp + str(i) + " "
+                self.info_screen.insert(tk.END, str(i) + " ")
+            print(temp)
+            self.info_screen.insert(tk.END, "\n")
+
+        else:
+            self.info_screen.insert(tk.END, str(txt) + "\n")
+            print(str(txt))
+        self.info_screen.yview_scroll(int(float(self.info_screen.index(tk.INSERT))), tk.UNITS)
+        self.scroll_bar.set(float(self.info_screen.index(tk.INSERT)) - 20, float(self.info_screen.index(tk.INSERT)))
+        self.info_screen.config(state='disabled')
+
+
+
+
+class StableWaiter: #Keep this, the classe is used a few times in the code.
+    """Generates intervals between executions of certain parts of code;
+    two methods: constant time, and percentage of total execution time """
+
+    def __init__(self, interval=1.0, percentage_of_time=10):
+        self.interval = interval
+        self.duty_cycle = percentage_of_time / 100
+        self.t1 = datetime.datetime.now(datetime.timezone.utc)
+
+    async def wait_async(self):
+        """Waits at approximately the same intervals independently of CPU speed
+        (if CPU is faster than certain threshold)
+        This is not mandatory, but makes UI smoother
+        Can be roughly simplified with asyncio.sleep(interval)"""
+
+        t2 = datetime.datetime.now(datetime.timezone.utc)
+        previous_frame_time = ((t2 - self.t1).total_seconds())
+        self.t1 = t2
+        await asyncio.sleep(min((self.interval * 2) - previous_frame_time, self.interval))
+
+    async def wait_async_constant_avg_time(self):
+        """Waits constant average time as a percentage of total execution time
+        O(1) avg difficulty, used to accelerate O(N^2) or worse algorithms by running them less frequently as N increases
+        This is not mandatory, but makes UI smoother
+        Can be roughly simplified with asyncio.sleep(interval), for example, it is used by autosaving in this app"""
+
+        t2 = datetime.datetime.now(datetime.timezone.utc)
+        previous_frame_time = ((t2 - self.t1).total_seconds())
+        self.t1 = t2
+
+        await asyncio.sleep(previous_frame_time / self.duty_cycle - previous_frame_time)
+
+
+class Packet:
+    transaction_number_bytes = 1  # use 1 byte to represent transaction field
+    packet_number_bytes = 1  # use 1 byte to represent packet field
+    time_number_bytes = 4  # 4*1-byte fields represent time: hours, minutes, seconds, microseconds
+    metadata_length_total_bytes = transaction_number_bytes + packet_number_bytes + time_number_bytes
+    datapoint_length_bytes = 2  # each data point is 2 bytes
+
+    def __init__(self, data: bytearray, time_delivered):
+        """Parse packet"""
+        self.data = data
+        self.time_delivered = time_delivered
+        # self.datahex=data.hex()
+
+        # self.print(data.hex())
+
+        self.transaction_number = struct.unpack('<B', self.data[0:0 + self.transaction_number_bytes])[0]
+        self.packet_number = struct.unpack('<B', self.data[1:1 + self.packet_number_bytes])[0]
+        time_packet_created = struct.unpack('<BBBB', self.data[2:2 + self.time_number_bytes])[::-1]
+        # time_packet_created.reverse()
+        # self.print(time_transmitted)
+
+        # transmit only 24 hours of time, year/month/date is not transmitted since experiment lasts only 6 hours,
+        # modify if longer interval is needed with no added jitter,
+        # but it is not required since overflow will lead to auto adjustment of offset
+        self.time_created = datetime.datetime(year=2000, month=1, day=1,
+                                              hour=time_packet_created[0],
+                                              minute=time_packet_created[1],
+                                              second=time_packet_created[2],
+                                              microsecond=round(
+                                                  1000000 * (math.pow(2, 8) - time_packet_created[3] - 1) /
+                                                  (math.pow(2, 8) + 1)
+                                              ),
+                                              tzinfo=datetime.timezone.utc
+                                              )  # .timestamp()
+        # cself.print(self.time_transmitted_datetime)
+
+        length = len(data) - self.metadata_length_total_bytes  # 2 bytes are metadata
+        number_of_datapoints = math.floor(length / self.datapoint_length_bytes)  # 2 bytes per datapoint
+
+        self.datapoints = [-1] * number_of_datapoints  # initialize list of datapoints
+
+        for i in range(number_of_datapoints):
+            self.datapoints[i] = struct.unpack('<H',
+                                               self.data[
+                                               self.metadata_length_total_bytes + self.datapoint_length_bytes * i:
+                                               self.metadata_length_total_bytes + self.datapoint_length_bytes * (i + 1)
+                                               ])[0]
+
+    def get_datapoints(self):
+        """Data load of the BLE packet"""
+        return self.datapoints
+
+
+class Transaction: #This is also used in the code
+    """One indivisible piece of useful data
+    2 modes of operation:
+    1) Size is known
+    2) Size is unknown
+    """
+
+    def __init__(self, size=0):
+        self.size = size
+        self.packets: {Packet} = {}
+        self.transaction_number = -1
+        self.finalized = False
+
+    def add_packet(self, data: bytearray, time_delivered):
+        if self.finalized:
+            # self.print("Error, this transaction is already finalized")
+            return -1
+
+        packet = Packet(data=data, time_delivered=time_delivered)  # create a Packet object
+
+        if self.transaction_number == -1:
+            # self.print("First packet of new transaction received")
+            self.transaction_number = packet.transaction_number
+
+        if self.transaction_number == packet.transaction_number:
+            # self.print("Adding new packet")
+            if packet.packet_number not in self.packets:
+                self.packets[packet.packet_number] = packet
+            else:
+                self.print("Error, this packet was already received")
+                return -1
+        else:
+            if self.size != 0:  # if size is not set, estimate number of packets.
+                self.print("Transaction probably finished successfully")
+                self.finalized = True
+                self.size = len(self.packets)
+                self.print("Transaction size")
+                return -2
+            else:
+                self.print("Error, Transaction number is different, this should never happen")
+                return -1
+
+        if len(self.packets) == self.size:
+            self.print("Transaction finished successfully")
+            self.finalized = True
+            return 0
+        else:
+            return 1  # continue waiting for more packets
+
+    def get_joined_data(self):
+        try:
+            if self.finalized:
+                all_datapoints = []
+                for i in range(self.size):
+                    all_datapoints.extend(self.packets[i].get_datapoints())
+
+                # removes 0s at the end, hopefully it does not delete useful data
+                while len(all_datapoints) >= 1 and all_datapoints[-1] == 0:
+                    all_datapoints.pop(-1)
+
+                self.print(all_datapoints)
+
+                return all_datapoints
+            else:
+                # self.print("Error, not finalized yet")
+                return None
+        except Exception:
+            return None
+
+    def get_times_of_delivery(self):
+        # should be in ascending order, but no checks are done
+        if self.finalized:
+            all_times_of_delivery = {}
+            for i in range(self.size):
+                all_times_of_delivery[i] = self.packets[i].time_delivered
+            return all_times_of_delivery
+        else:
+            # self.print("Error, not finalized yet")
+            return None
+
+    def get_min_time_of_transaction_delivery(self):
+        if self.finalized:
+            return min(self.get_times_of_delivery().values())
+        else:
+            return None
+
+    def get_times_of_packet_creation(self):  # for debugging
+        # should be in ascending order, but no checks are done
+        if self.finalized:
+            all_times_of_transmitting = {}
+            for i in range(self.size):
+                all_times_of_transmitting[i] = self.packets[i].time_created
+            return all_times_of_transmitting
+        else:
+            # self.print("Error, not finalized yet")
+            return None
+
+    def get_min_time_of_transaction_creation(self):
+        if self.finalized:
+            return min(self.get_times_of_packet_creation().values())
+        else:
+            return None
+
+    def print(self, all_datapoints):
+        pass
+
+
+if __name__ == "__main__":
+    loop = asyncio.get_event_loop()
+    app = App(loop)
+    
+    loop.run_forever()
